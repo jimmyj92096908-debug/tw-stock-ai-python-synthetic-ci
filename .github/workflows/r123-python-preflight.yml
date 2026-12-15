@@ -128,8 +128,10 @@ jobs:
           args += ["/usr/bin/python3","-I","-B","-c",probe,unit,os.readlink("/proc/self/ns/net")]
           def diagnose():
               import json
-              cmd = ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--boot", "--unit="+unit,
-                     "--no-pager", "--quiet", "--lines=16", "--output=json", "--output-fields=MESSAGE,ERRNO"]
+              time.sleep(0.5)
+              cmd = ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--boot", 
+                     "--no-pager", "--quiet", "--lines=16", "--output=json", "--output-fields=MESSAGE,ERRNO,UNIT,_SYSTEMD_UNIT,OBJECT_SYSTEMD_UNIT",
+                     "UNIT="+unit, "+", "_SYSTEMD_UNIT="+unit, "+", "OBJECT_SYSTEMD_UNIT="+unit]
               try:
                   with sp.Popen(cmd, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL) as reader:
                       def limit(sig, frame):
@@ -147,8 +149,14 @@ jobs:
                       print("JOURNAL unavailable or oversized")
                       return
                   count = 0
+                  matches = [0,0,0]
                   for line in data.splitlines():
                       item = json.loads(line)
+                      keys = ("UNIT","_SYSTEMD_UNIT","OBJECT_SYSTEMD_UNIT")
+                      flags = [item.get(key) == unit for key in keys]
+                      if not any(flags):
+                          continue
+                      matches = [a+int(b) for a,b in zip(matches,flags)]
                       msg = item.get("MESSAGE")
                       if not isinstance(msg,str):
                           continue
@@ -158,7 +166,7 @@ jobs:
                           err = str(item.get("ERRNO",""))
                           print("UNIT_DIAG", safe, "errno", err if re.fullmatch("[0-9]{1,4}",err) else "unknown")
                           count += 1
-                  print("JOURNAL_MATCHES",count)
+                  print("JOURNAL_FIELDS", *matches, "JOURNAL_MATCHES",count)
               except (OSError, ValueError, sp.SubprocessError):
                   print("JOURNAL unavailable")
           interrupt = []
