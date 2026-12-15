@@ -72,6 +72,16 @@ jobs:
           need(len(lines) == 1 and lines[0].startswith("0::/"), "cgroup-v2")
           cg = pathlib.Path("/sys/fs/cgroup") / lines[0][4:]
           need(cg.name == sys.argv[1], "unit-membership")
+          need(os.statvfs("/tmp").f_flag & os.ST_RDONLY, "tmp-parent-writable")
+          need(os.getcwd() == "/tmp/scratch" and os.path.ismount("/tmp/scratch"), "scratch-mount")
+          fs = os.statvfs("/tmp/scratch")
+          need(0 < fs.f_blocks * fs.f_frsize <= 16777216 and 0 < fs.f_files <= 256, "scratch-size")
+          need(not (fs.f_flag & os.ST_RDONLY), "scratch-not-writable")
+          flags = os.ST_NOSUID | os.ST_NODEV | os.ST_NOEXEC
+          need(fs.f_flag & flags == flags, "scratch-flags")
+          mounts = [line for line in read("/proc/self/mountinfo").splitlines() if line.split()[4] == "/tmp/scratch"]
+          need(len(mounts) == 1 and " - tmpfs " in mounts[0], "scratch-type")
+          print("SCRATCH_VERIFIED", fs.f_blocks * fs.f_frsize, fs.f_files, flush=True)
           quota = read(cg / "cpu.max").split()
           print("CPU_MAX", *quota, flush=True)
           need(len(quota) == 2 and quota[0] == quota[1] and quota[0].isascii() and quota[0].isdigit() and 1000 <= int(quota[0]) <= 1000000, "cpu-quota")
@@ -118,13 +128,10 @@ jobs:
           need(read(cg / "pids.current") == "1", "task-count-after-denial")
           need(os.statvfs("/").f_flag & os.ST_RDONLY, "root-not-readonly")
           need(os.statvfs("/sys/fs/cgroup").f_flag & os.ST_RDONLY, "cgroup-not-readonly")
-          fs = os.statvfs("/tmp")
-          need(0 < fs.f_blocks * fs.f_frsize <= 16777216 and 0 < fs.f_files <= 256, "scratch-size")
-          need(not (fs.f_flag & os.ST_RDONLY), "scratch-not-writable")
           print(json.dumps({"status": "PARTIAL_PREFLIGHT_ONLY", "uid_nonroot": True, "pids_max": 1, "address_space_hard": 268435456, "memory_max": 536870912, "swap_max": 0, "scratch_bytes": fs.f_blocks * fs.f_frsize, "scratch_inodes": fs.f_files, "network_socket_denial": True, "fork_denial": True, "address_space_denial": True, "VmRSS": status.get("VmRSS", "UNKNOWN").strip(), "VmHWM": status.get("VmHWM", "UNKNOWN").strip(), "memory_peak_bytes": read(cg / "memory.peak"), "candidate_tests_run": 0, "formal_pass_increment": 0}, sort_keys=True))
           '''
           args = ["/usr/bin/timeout","--signal=TERM","--kill-after=5s","90s","/usr/bin/sudo","-n","/usr/bin/systemd-run","--unit="+unit,"--wait","--pipe","--quiet","--collect","--service-type=exec"]
-          args += shlex.split("""-p DynamicUser=yes -p TasksMax=1 -p CPUQuota=100% -p LimitAS=268435456:268435456 -p MemoryMax=536870912 -p MemorySwapMax=0 -p LimitFSIZE=1048576:1048576 -p LimitCORE=0 -p RuntimeMaxSec=60s -p TimeoutStartSec=10s -p TimeoutStopSec=5s -p RuntimeRandomizedExtraSec=0 -p Restart=no -p KillMode=control-group -p SendSIGKILL=yes -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p AmbientCapabilities= -p ProtectSystem=strict -p ProtectHome=yes -p ProtectControlGroups=yes -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p PrivateNetwork=yes -p RestrictAddressFamilies= -p PrivateIPC=yes -p SystemCallArchitectures=native -p RestrictNamespaces=yes -p PrivateDevices=yes -p 'TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=16M,nr_inodes=256' -p 'InaccessiblePaths=/run /var/tmp /dev/shm' -p WorkingDirectory=/tmp -p UMask=0077""")
+          args += shlex.split("""-p DynamicUser=yes -p TasksMax=1 -p CPUQuota=100% -p LimitAS=268435456:268435456 -p MemoryMax=536870912 -p MemorySwapMax=0 -p LimitFSIZE=1048576:1048576 -p LimitCORE=0 -p RuntimeMaxSec=60s -p TimeoutStartSec=10s -p TimeoutStopSec=5s -p RuntimeRandomizedExtraSec=0 -p Restart=no -p KillMode=control-group -p SendSIGKILL=yes -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p AmbientCapabilities= -p ProtectSystem=strict -p ProtectHome=yes -p ProtectControlGroups=yes -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p PrivateNetwork=yes -p RestrictAddressFamilies= -p PrivateIPC=yes -p SystemCallArchitectures=native -p RestrictNamespaces=yes -p PrivateDevices=yes -p 'TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=16M,nr_inodes=256' -p 'InaccessiblePaths=/run /var/tmp /dev/shm' -p ReadOnlyPaths=/tmp -p 'TemporaryFileSystem=/tmp/scratch:rw,nosuid,nodev,noexec,size=16M,nr_inodes=256,mode=1777' -p WorkingDirectory=/tmp/scratch -p UMask=0077""")
           args += ["/usr/bin/python3","-I","-B","-c",probe,unit,os.readlink("/proc/self/ns/net")]
           def diagnose():
               import json
