@@ -133,26 +133,29 @@ jobs:
           args = ["/usr/bin/timeout","--signal=TERM","--kill-after=5s","90s","/usr/bin/sudo","-n","/usr/bin/systemd-run","--unit="+unit,"--wait","--pipe","--quiet","--collect","--service-type=exec"]
           args += shlex.split("""-p DynamicUser=yes -p TasksMax=1 -p CPUQuota=100% -p LimitAS=268435456:268435456 -p MemoryMax=536870912 -p MemorySwapMax=0 -p LimitFSIZE=1048576:1048576 -p LimitCORE=0 -p RuntimeMaxSec=60s -p TimeoutStartSec=10s -p TimeoutStopSec=5s -p RuntimeRandomizedExtraSec=0 -p Restart=no -p KillMode=control-group -p SendSIGKILL=yes -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p AmbientCapabilities= -p ProtectSystem=strict -p ProtectHome=yes -p ProtectControlGroups=yes -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p PrivateNetwork=yes -p RestrictAddressFamilies= -p PrivateIPC=yes -p SystemCallArchitectures=native -p RestrictNamespaces=yes -p PrivateDevices=yes -p 'TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=16M,nr_inodes=256' -p 'InaccessiblePaths=/run /var/tmp /dev/shm' -p ReadOnlyPaths=/tmp -p 'TemporaryFileSystem=/tmp/scratch:rw,nosuid,nodev,noexec,size=16M,nr_inodes=256,mode=1777' -p WorkingDirectory=/tmp/scratch -p UMask=0077""")
           args += ["/usr/bin/python3","-I","-B","-c",probe,unit,os.readlink("/proc/self/ns/net")]
-          def diagnose():
+          def diagnose(prefix=False):
               import json
-              time.sleep(0.5)
+              if not prefix:
+                  time.sleep(0.5)
               cmd = ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--boot", 
-                     "--no-pager", "--quiet", "--lines=16", "--output=json", "--output-fields=MESSAGE,ERRNO,UNIT,_SYSTEMD_UNIT,OBJECT_SYSTEMD_UNIT",
+                     "--no-pager", "--quiet", "--lines=8", "--output=json", "--output-fields=MESSAGE,ERRNO,UNIT,_SYSTEMD_UNIT,OBJECT_SYSTEMD_UNIT",
                      "UNIT="+unit, "+", "_SYSTEMD_UNIT="+unit, "+", "OBJECT_SYSTEMD_UNIT="+unit]
+              if prefix:
+                  cmd = cmd[:-5] + ["--since=-2min", "--grep=^"+re.escape(unit)+": "]
               try:
                   with sp.Popen(cmd, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL) as reader:
                       def limit(sig, frame):
                           raise TimeoutError()
                       signal.signal(signal.SIGALRM, limit)
-                      signal.alarm(4)
+                      signal.alarm(2)
                       try:
-                          data = reader.stdout.read(32769)
+                          data = reader.stdout.read(16385)
                           reader.wait(timeout=1)
                       finally:
                           signal.alarm(0)
                           if reader.poll() is None:
                               reader.kill()
-                  if reader.returncode or len(data)>32768:
+                  if reader.returncode or len(data)>16384:
                       print("JOURNAL unavailable or oversized")
                       return
                   count = 0
@@ -161,14 +164,19 @@ jobs:
                       item = json.loads(line)
                       keys = ("UNIT","_SYSTEMD_UNIT","OBJECT_SYSTEMD_UNIT")
                       flags = [item.get(key) == unit for key in keys]
-                      if not any(flags):
+                      msg = item.get("MESSAGE")
+                      if prefix and not (isinstance(msg,str) and msg.startswith(unit+": ")):
+                          continue
+                      if not prefix and not any(flags):
                           continue
                       matches = [a+int(b) for a,b in zip(matches,flags)]
-                      msg = item.get("MESSAGE")
                       if not isinstance(msg,str):
                           continue
+                      kind = next((x for x in ("Failed at step","Failed to set up","Main process exited","Failed with result","Started","Starting","Stopped","Deactivated","Failed to start","NAMESPACE") if x in msg),"other")
+                      err = str(item.get("ERRNO",""))
+                      print("UNIT_EVENT", "prefix" if prefix else "fields",kind,err if re.fullmatch("[0-9]{1,4}",err) else "unknown")
                       found = re.search(r"Failed (?:to set up (?:mount|IPC|UTS) namespacing|at step NAMESPACE|to open IPC namespace path|to mount |to bind mount )",msg)
-                      if found and count < 4:
+                      if found and count < 2:
                           safe = re.sub(r"[^a-zA-Z0-9 /_.:()=+-]", "?", msg[found.start():][:280])
                           err = str(item.get("ERRNO",""))
                           print("UNIT_DIAG", safe, "errno", err if re.fullmatch("[0-9]{1,4}",err) else "unknown")
@@ -241,6 +249,7 @@ jobs:
                   print("CLEANUP", "seen", seen, "empty", empty, "cgroup_absent", gone, "unit_absent", unloaded, flush=True)
                   if rc == 226 and not interrupt:
                       diagnose()
+                      diagnose(True)
                   check(gone and unloaded and stop in (None,0), "cleanup")
           check(rc == 0 and not interrupt and seen and empty, "preflight")
           print("PARTIAL_PREFLIGHT_ONLY; CANDIDATE_TESTS_NOT_RUN; NO_FORMAL_ADMISSION")
