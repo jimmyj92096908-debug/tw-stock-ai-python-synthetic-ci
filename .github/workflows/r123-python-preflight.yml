@@ -1,0 +1,128 @@
+name: R123 isolated Python preflight (no candidate tests)
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: r123-python-preflight
+  cancel-in-progress: false
+jobs:
+  preflight:
+    if: ${{ github.repository == 'jimmyj92096908-debug/tw-stock-ai-python-synthetic-ci' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Observe bounded synthetic-only sandbox
+        shell: bash
+        run: |
+          set -euo pipefail
+          # No checkout, package installation, third-party actions, artifact or cache.
+          # This is a preflight probe, never a candidate test or research runner.
+          [[ "$GITHUB_REPOSITORY" == 'jimmyj92096908-debug/tw-stock-ai-python-synthetic-ci' ]]
+          [[ "$GITHUB_REF" == 'refs/heads/main' && "$GITHUB_RUN_ATTEMPT" == '1' ]]
+          [[ "$RUNNER_ENVIRONMENT" == 'github-hosted' && "$RUNNER_OS" == 'Linux' && "$RUNNER_ARCH" == 'X64' ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$(stat -fc %T /sys/fs/cgroup)" == 'cgroup2fs' ]]
+          [[ "$(uname -m)" == 'x86_64' ]]
+          . /etc/os-release
+          [[ "$ID" == 'ubuntu' && "$VERSION_ID" == '24.04' ]]
+          unit="r123-python-preflight-${GITHUB_RUN_ID}.service"
+          hostnet="$(readlink /proc/self/ns/net)"
+          probe="$(cat <<'PY_PROBE'
+          import errno, json, mmap, os, pathlib, resource, socket, sys
+          
+          def need(ok, label):
+              if not ok:
+                  raise SystemExit("BLOCKED:" + label)
+          
+          def read(path):
+              return pathlib.Path(path).read_text().strip()
+          
+          status = dict(line.split(":", 1) for line in read("/proc/self/status").splitlines() if ":" in line)
+          need(os.getuid() != 0 and os.geteuid() != 0, "nonroot")
+          need(int(status["CapEff"].strip(), 16) == 0 and int(status["CapBnd"].strip(), 16) == 0, "caps")
+          need(status["NoNewPrivs"].strip() == "1" and status["Seccomp"].strip() == "2", "privileges")
+          need(status["Threads"].strip() == "1", "threads")
+          need(resource.getrlimit(resource.RLIMIT_AS) == (268435456, 268435456), "address-space")
+          need(resource.getrlimit(resource.RLIMIT_CORE) == (0, 0), "core")
+          need(resource.getrlimit(resource.RLIMIT_FSIZE) == (1048576, 1048576), "file-size")
+          lines = read("/proc/self/cgroup").splitlines()
+          need(len(lines) == 1 and lines[0].startswith("0::/"), "cgroup-v2")
+          cg = pathlib.Path("/sys/fs/cgroup") / lines[0][4:]
+          need(cg.name == sys.argv[1], "unit-membership")
+          for field, expected in (("pids.max", "1"), ("pids.current", "1"), ("memory.max", "536870912"), ("memory.swap.max", "0")):
+              need(read(cg / field) == expected, field)
+          need(read(cg / "cgroup.procs") == str(os.getpid()), "only-process")
+          need(read(cg / "cgroup.threads") == str(os.getpid()), "only-task")
+          need(os.readlink("/proc/self/ns/net") != sys.argv[2], "private-network")
+          need(all(not k.startswith(("GITHUB_", "ACTIONS_")) and k not in ("GH_TOKEN", "DATABASE_URL", "NEON_API_KEY", "LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET") for k in os.environ), "no-listed-secret-env")
+          for entry in os.listdir("/proc/self/fd"):
+              try:
+                  target = os.readlink("/proc/self/fd/" + entry)
+              except FileNotFoundError:
+                  continue
+              need(entry in ("0", "1", "2") and not target.startswith("socket:"), "unexpected-fd")
+          for fam in (socket.AF_INET, socket.AF_INET6, socket.AF_UNIX):
+              try:
+                  s = socket.socket(fam, socket.SOCK_STREAM)
+              except OSError as exc:
+                  need(exc.errno in (errno.EAFNOSUPPORT, errno.EPERM, errno.EACCES), "socket-unexpected-error")
+              else:
+                  s.close()
+                  raise SystemExit("BLOCKED:socket-created")
+          # Bounded denial checks: no external connection and no committed memory pressure.
+          try:
+              mapping = mmap.mmap(-1, 268435457, prot=0)
+          except OSError as exc:
+              need(exc.errno == errno.ENOMEM, "mmap-unexpected-error")
+          else:
+              mapping.close()
+              raise SystemExit("BLOCKED:address-space-allocation-allowed")
+          # At most one attempted fork after kernel readback; unexpected child exits immediately.
+          try:
+              pid = os.fork()
+          except OSError as exc:
+              need(exc.errno == errno.EAGAIN, "fork-unexpected-error")
+          else:
+              if pid == 0:
+                  os._exit(0)
+              os.waitpid(pid, 0)
+              raise SystemExit("BLOCKED:second-task-allowed")
+          need(read(cg / "pids.current") == "1", "task-count-after-denial")
+          need(os.statvfs("/").f_flag & os.ST_RDONLY, "root-not-readonly")
+          need(os.statvfs("/sys/fs/cgroup").f_flag & os.ST_RDONLY, "cgroup-not-readonly")
+          fs = os.statvfs("/tmp")
+          need(0 < fs.f_blocks * fs.f_frsize <= 16777216 and 0 < fs.f_files <= 256, "scratch-size")
+          need(not (fs.f_flag & os.ST_RDONLY), "scratch-not-writable")
+          print(json.dumps({"status": "PARTIAL_PREFLIGHT_ONLY", "uid_nonroot": True, "pids_max": 1, "address_space_hard": 268435456, "memory_max": 536870912, "swap_max": 0, "scratch_bytes": fs.f_blocks * fs.f_frsize, "scratch_inodes": fs.f_files, "network_socket_denial": True, "fork_denial": True, "address_space_denial": True, "VmRSS": status.get("VmRSS", "UNKNOWN").strip(), "VmHWM": status.get("VmHWM", "UNKNOWN").strip(), "memory_peak_bytes": read(cg / "memory.peak"), "candidate_tests_run": 0, "formal_pass_increment": 0}, sort_keys=True))
+          PY_PROBE
+          )"
+          printf 'R123 preflight only: run=%s commit=%s kernel=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" "$(uname -r)"
+          systemctl --version | sed -n '1p'
+          # Separate unprivileged transient service; all limits are set before its exec.
+          # Known, tiny probe only. No candidate imports or access to the original repository.
+          # Stop is explicit even if wrapper exits; no auto-retry.
+          cleanup() { sudo -n /usr/bin/systemctl stop "$unit" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          set +e
+          /usr/bin/timeout --signal=TERM --kill-after=5s 90s sudo -n /usr/bin/systemd-run \
+            --unit="$unit" --wait --pipe --quiet --collect --service-type=exec \
+            -p DynamicUser=yes -p TasksMax=1 -p CPUQuota=100% \
+            -p LimitAS=268435456:268435456 -p MemoryMax=536870912 -p MemorySwapMax=0 \
+            -p LimitFSIZE=1048576:1048576 -p LimitCORE=0 \
+            -p RuntimeMaxSec=60s -p TimeoutStartSec=10s -p TimeoutStopSec=5s \
+            -p RuntimeRandomizedExtraSec=0 -p Restart=no -p KillMode=control-group -p SendSIGKILL=yes \
+            -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p AmbientCapabilities= \
+            -p ProtectSystem=strict -p ProtectHome=yes -p ProtectControlGroups=yes \
+            -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes \
+            -p PrivateNetwork=yes -p RestrictAddressFamilies=none -p PrivateIPC=yes \
+            -p SystemCallArchitectures=native -p RestrictNamespaces=yes -p PrivateDevices=yes \
+            -p 'TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=16M,nr_inodes=256' \
+            -p 'InaccessiblePaths=/run /var/tmp /dev/shm' -p WorkingDirectory=/tmp -p UMask=0077 \
+            /usr/bin/python3 -I -B -c "$probe" "$unit" "$hostnet" </dev/null
+          rc=$?
+          set -e
+          printf 'PRECHECK_EXIT=%d\n' "$rc"
+          # Report only partial evidence. Full host staging/transport, timeout and recovery
+          # qualification and protected budget remain separate requirements.
+          [[ "$rc" == 0 ]] || exit "$rc"
+          echo 'PARTIAL_PREFLIGHT_ONLY; CANDIDATE_TESTS_NOT_RUN; NO_FORMAL_ADMISSION'
