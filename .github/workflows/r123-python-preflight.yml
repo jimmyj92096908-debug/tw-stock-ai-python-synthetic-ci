@@ -1,4 +1,4 @@
-name: R123 isolated Python preflight (no candidate tests)
+name: R161 candidate read-only runner qualification (no research or mounts)
 on:
   workflow_dispatch:
 permissions: {}
@@ -6,250 +6,151 @@ concurrency:
   group: r123-python-preflight
   cancel-in-progress: false
 jobs:
-  preflight:
+  qualification:
     if: ${{ github.repository == 'jimmyj92096908-debug/tw-stock-ai-python-synthetic-ci' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 1
     steps:
-      - name: Observe bounded synthetic-only sandbox
+      - name: Read only target qualification (no privilege escalation)
         shell: /usr/bin/python3 -I -B {0}
         run: |
-          import os, pathlib, platform, re, signal, subprocess as sp, sys, time, shlex, select
-          P = pathlib.Path
-          env = os.environ
-          def check(ok, tag):
-              if not ok:
-                  raise SystemExit("BLOCKED:" + tag)
-          def query(*args):
-              return sp.check_output(args, timeout=4, stdin=sp.DEVNULL, text=True).strip()
-          rid = env["GITHUB_RUN_ID"]
-          check(re.fullmatch("[0-9]+", rid) and env["GITHUB_REPOSITORY"] == "jimmyj92096908-debug/tw-stock-ai-python-synthetic-ci" and env["GITHUB_REF"] == "refs/heads/main" and env["GITHUB_RUN_ATTEMPT"] == "1", "identity")
-          check(env["RUNNER_ENVIRONMENT"] == "github-hosted" and env["RUNNER_OS"] == "Linux" and env["RUNNER_ARCH"] == "X64" and platform.machine() == "x86_64", "runner")
-          release = platform.freedesktop_os_release()
-          check(release["ID"] == "ubuntu" and release["VERSION_ID"] == "24.04", "os")
-          unit = "r123-python-preflight-" + rid + ".service"
-          root = P("/sys/fs/cgroup")
-          cg = root / "system.slice" / unit
-          ctl = "/usr/bin/systemctl"
-          ver = "255.4-1ubuntu8.19"
-          pkg = query("/usr/bin/dpkg-query", "-W", "-f=${Version}", "systemd")
-          mgr = query(ctl, "show", "-p", "Version", "--value")
-          features = query(ctl, "show", "-p", "Features", "--value").split()
-          print("HOST", rid, env["GITHUB_SHA"], platform.release(), pkg, mgr, "+SECCOMP" in features, flush=True)
-          check(pkg == ver and mgr in (ver, "255 (" + ver + ")") and "+SECCOMP" in features, "manager")
-          check(query("/usr/bin/systemd-run", "--version").splitlines()[0] == "systemd 255 (" + ver + ")", "client")
-          check("errno" in P("/proc/sys/kernel/seccomp/actions_avail").read_text().split(), "seccomp")
-          check(query("/usr/bin/stat", "-fc", "%T", str(root)) == "cgroup2fs" and {"cpu","memory","pids"} <= set((cg.parent / "cgroup.controllers").read_text().split()), "cgroup")
-          def absent():
+          """R161, candidate read-only qualification of the existing public CI runner.
+          No mount, unmount, sudo, systemd invocation, network, checkout, or candidate tests.
+          Observations never grant authorization. No retry or fallback for STATMOUNT_BY_FD.
+          """
+          import ctypes as C
+          import json
+          import os
+          import platform
+          import re
+          import resource
+          import signal
+          import stat
+          import sys
+          
+          REPO = 'jimmyj92096908-debug/tw-stock-ai-python-synthetic-ci'
+          KERNEL = '7.0.0-1020-azure'
+          CAP = 262144 * 1024
+          MAX_READ = 262144
+          WANTED = 3
+          BUFFER = 4096
+          class Blocked(Exception):
+              pass
+          
+          def need(condition, reason):
+              if not condition:
+                  raise Blocked(reason)
+          
+          def bounded(path, limit=MAX_READ):
+              with open(path, 'rb') as f:
+                  data = f.read(limit + 1)
+              need(len(data) <= limit, 'bounded-read')
+              return data.decode('utf-8', errors='strict')
+          
+          def install_limits():
+              status = dict(x.split(':',1) for x in bounded('/proc/self/status',65536).splitlines() if ':' in x)
+              need(int(status['VmSize'].split()[0]) < CAP//1024 and int(status['Threads']) == 1,'interpreter-preflight')
+              for kind, maximum in ((resource.RLIMIT_AS,CAP),(resource.RLIMIT_CPU,2),(resource.RLIMIT_FSIZE,1048576),(resource.RLIMIT_CORE,0)):
+                  old_soft, old_hard = resource.getrlimit(kind)
+                  bound = min(x for x in (maximum,old_soft,old_hard) if x >= 0)
+                  resource.setrlimit(kind,(bound,bound))
+                  need(resource.getrlimit(kind)==(bound,bound),'resource-readback')
+              signal.alarm(10)
+          
+          def target_mismatches(env, release, kernel, arch, uid, euid, manager):
+              expected={'GITHUB_REPOSITORY':REPO,'GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','RUNNER_ENVIRONMENT':'github-hosted','RUNNER_OS':'Linux','RUNNER_ARCH':'X64'}
+              reasons=[k for k,v in expected.items() if env.get(k)!=v]
+              if not re.fullmatch(r'[0-9]{1,20}',env.get('GITHUB_RUN_ID','')): reasons.append('run-id')
+              if not re.fullmatch(r'[a-f0-9]{40}',env.get('GITHUB_SHA','')): reasons.append('commit')
+              if (release.get('ID'),release.get('VERSION_ID'),arch)!=('ubuntu','24.04','x86_64'): reasons.append('platform')
+              if kernel!=KERNEL: reasons.append('kernel')
+              if uid==0 or uid!=euid: reasons.append('nonroot')
+              if manager!='systemd': reasons.append('manager')
+              return reasons
+          
+          class Request(C.Structure):
+              _fields_=[('size',C.c_uint32),('mnt_fd',C.c_uint32),('mnt_id',C.c_uint64),('param',C.c_uint64),('mnt_ns_id',C.c_uint64)]
+          class Prefix(C.Structure):
+              _fields_=[('size',C.c_uint32),('mnt_opts',C.c_uint32),('mask',C.c_uint64),('sb_dev_major',C.c_uint32),('sb_dev_minor',C.c_uint32),('sb_magic',C.c_uint64),('sb_flags',C.c_uint32),('fs_type',C.c_uint32),('mnt_id',C.c_uint64),('mnt_parent_id',C.c_uint64),('mnt_id_old',C.c_uint32),('mnt_parent_id_old',C.c_uint32),('mnt_attr',C.c_uint64),('mnt_propagation',C.c_uint64),('mnt_peer_group',C.c_uint64),('mnt_master',C.c_uint64)]
+          
+          def identity(fd):
+              s=os.fstat(fd)
+              need(stat.S_ISDIR(s.st_mode) and not os.get_inheritable(fd),'fd-type')
+              ids=re.findall(r'^mnt_id:\s*([0-9]+)$',bounded('/proc/self/fdinfo/'+str(fd),4096),re.M)
+              need(len(ids)==1,'fd-mount-id')
+              return (os.major(s.st_dev),os.minor(s.st_dev),s.st_ino,int(ids[0]),os.readlink('/proc/self/ns/mnt'))
+          
+          def decode(raw, ident):
+              need(len(raw)==BUFFER and C.sizeof(Request)==32 and C.sizeof(Prefix)==96,'abi')
+              p=Prefix.from_buffer_copy(raw)
+              need(96<=p.size<=BUFFER and p.mask==WANTED,'response-fields')
+              need((p.sb_dev_major,p.sb_dev_minor,p.mnt_id_old)==(ident[0],ident[1],ident[3]) and p.mnt_id>2**32,'identity')
+              # Distinguish actual mount flags from superblock flags, never infer one from the other.
+              return {'mount_id':p.mnt_id_old,'unique_id':p.mnt_id,'sb_readonly':bool(p.sb_flags&1),'mount_readonly':bool(p.mnt_attr&1),'propagation':p.mnt_propagation,'peer_group':p.mnt_peer_group,'master':p.mnt_master}
+          
+          def check_mountinfo(text, observation, ident):
+              rows=[line.split() for line in text.splitlines() if line.split() and line.split()[0]==str(ident[3])]
+              need(len(rows)==1,'mountinfo-identity')
+              row=rows[0]; need(len(row)>=10 and '-' in row,'mountinfo-schema')
+              sep=row.index('-'); need(sep>=6 and len(row)==sep+4,'mountinfo-fields')
+              need(row[2]==f'{ident[0]}:{ident[1]}','mountinfo-device')
+              flags=row[5].split(','); sbflags=row[sep+3].split(',')
+              need(('ro' in flags)!=('rw' in flags) and ('ro' in sbflags)!=('rw' in sbflags),'mountinfo-ro-schema')
+              need(('ro' in flags)==observation['mount_readonly'] and ('ro' in sbflags)==observation['sb_readonly'],'mountinfo-ro-drift')
+              optional=row[6:sep]
+              shared=[x for x in optional if x.startswith('shared:')]
+              masters=[x for x in optional if x.startswith('master:')]
+              need(len(shared)<=1 and len(masters)<=1,'mountinfo-propagation-schema')
+              # Only a clean, private parent is eligible for further consideration.
+              clean=not optional and observation['propagation']==(1<<18) and observation['peer_group']==observation['master']==0
+              return {'private_parent_observed':clean,'mount_readonly':observation['mount_readonly'],'sb_readonly':observation['sb_readonly']}
+          
+          def observe(path):
+              # Fixed root-owned top-level directory, no caller-provided path in entry point.
+              need(path in ('/run','/tmp'),'fixed-path')
+              fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
               try:
-                  cg.lstat()
-              except FileNotFoundError:
-                  cg.parent.stat()
-                  return True
-              return False
-          def missing():
-              return not query(ctl, "list-units", "--all", "--plain", "--no-legend", "--no-pager", unit)
-          check(absent() and missing(), "collision")
-          check(query("/usr/bin/sudo", "-n", ctl, "is-active", "system.slice") == "active", "slice")
-          probe = r'''import errno, json, mmap, os, pathlib, resource, socket, sys
-
-          def need(ok, label):
-              if not ok:
-                  raise SystemExit("BLOCKED:" + label)
-
-          def read(path):
-              return pathlib.Path(path).read_text().strip()
-
-          status = dict(line.split(":", 1) for line in read("/proc/self/status").splitlines() if ":" in line)
-          need(os.getuid() != 0 and os.geteuid() != 0, "nonroot")
-          need(int(status["CapEff"].strip(), 16) == 0 and int(status["CapBnd"].strip(), 16) == 0, "caps")
-          need(status["NoNewPrivs"].strip() == "1" and status["Seccomp"].strip() == "2", "privileges")
-          need(status["Threads"].strip() == "1", "threads")
-          need(resource.getrlimit(resource.RLIMIT_AS) == (268435456, 268435456), "address-space")
-          need(resource.getrlimit(resource.RLIMIT_CORE) == (0, 0), "core")
-          need(resource.getrlimit(resource.RLIMIT_FSIZE) == (1048576, 1048576), "file-size")
-          lines = read("/proc/self/cgroup").splitlines()
-          need(len(lines) == 1 and lines[0].startswith("0::/"), "cgroup-v2")
-          cg = pathlib.Path("/sys/fs/cgroup") / lines[0][4:]
-          need(cg.name == sys.argv[1], "unit-membership")
-          need(os.statvfs("/tmp").f_flag & os.ST_RDONLY, "tmp-parent-writable")
-          need(os.getcwd() == "/tmp/scratch" and os.path.ismount("/tmp/scratch"), "scratch-mount")
-          fs = os.statvfs("/tmp/scratch")
-          need(0 < fs.f_blocks * fs.f_frsize <= 16777216 and 0 < fs.f_files <= 256, "scratch-size")
-          need(not (fs.f_flag & os.ST_RDONLY), "scratch-not-writable")
-          flags = os.ST_NOSUID | os.ST_NODEV | os.ST_NOEXEC
-          need(fs.f_flag & flags == flags, "scratch-flags")
-          mounts = [line for line in read("/proc/self/mountinfo").splitlines() if line.split()[4] == "/tmp/scratch"]
-          need(len(mounts) == 1 and " - tmpfs " in mounts[0], "scratch-type")
-          print("SCRATCH_VERIFIED", fs.f_blocks * fs.f_frsize, fs.f_files, flush=True)
-          quota = read(cg / "cpu.max").split()
-          print("CPU_MAX", *quota, flush=True)
-          need(len(quota) == 2 and quota[0] == quota[1] and quota[0].isascii() and quota[0].isdigit() and 1000 <= int(quota[0]) <= 1000000, "cpu-quota")
-          import time
-          time.sleep(0.5)
-          for field, expected in (("pids.max", "1"), ("pids.current", "1"), ("memory.max", "536870912"), ("memory.swap.max", "0")):
-              need(read(cg / field) == expected, field)
-          need(read(cg / "cgroup.procs") == str(os.getpid()), "only-process")
-          need(read(cg / "cgroup.threads") == str(os.getpid()), "only-task")
-          need(os.readlink("/proc/self/ns/net") != sys.argv[2], "private-network")
-          need(all(not k.startswith(("GITHUB_", "ACTIONS_")) and k not in ("GH_TOKEN", "DATABASE_URL", "NEON_API_KEY", "LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET") for k in os.environ), "no-listed-secret-env")
-          for entry in os.listdir("/proc/self/fd"):
+                  before=identity(fd)
+                  pre=bounded('/proc/self/mountinfo')
+                  req=Request(C.sizeof(Request),fd,0,WANTED,0)
+                  raw=C.create_string_buffer(BUFFER)
+                  fn=C.CDLL(None,use_errno=True).syscall; fn.restype=C.c_long
+                  C.set_errno(0)
+                  result=fn(C.c_long(457),C.byref(req),C.byref(raw),C.c_size_t(BUFFER),C.c_uint(1))
+                  if result!=0: raise Blocked('statmount-by-fd-errno-'+str(C.get_errno()))
+                  obs=decode(raw.raw,before)
+                  post=bounded('/proc/self/mountinfo')
+                  need(pre==post and identity(fd)==before,'observation-drift')
+                  fresh=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+                  try: need(identity(fresh)==before,'path-drift')
+                  finally: os.close(fresh)
+                  obs.update(check_mountinfo(post,obs,before))
+                  return obs
+              finally: os.close(fd)
+          
+          def main():
+              result={'scope':'READONLY_RUNNER_QUALIFICATION_CANDIDATE','execution_authorized':False,'research_execution_authorized':False,'formal_pass_increment':0,'candidate_tests_run':0,'status':'BLOCKED'}
               try:
-                  target = os.readlink("/proc/self/fd/" + entry)
-              except FileNotFoundError:
-                  continue
-              need(entry in ("0", "1", "2") and not target.startswith("socket:"), "unexpected-fd")
-          for fam in (socket.AF_INET, socket.AF_INET6, socket.AF_UNIX):
-              try:
-                  s = socket.socket(fam, socket.SOCK_STREAM)
+                  install_limits()
+                  mismatches=target_mismatches(os.environ,platform.freedesktop_os_release(),platform.release(),platform.machine(),os.getuid(),os.geteuid(),bounded('/proc/1/comm',128).strip())
+                  result['kernel']=platform.release()
+                  result['mismatches']=mismatches
+                  if mismatches:
+                      result['reason']='target-not-qualified'
+                  else:
+                      result['run_id']=os.environ['GITHUB_RUN_ID']; result['commit']=os.environ['GITHUB_SHA']
+                      result['run_parent']=observe('/run')
+                      result['tmp_parent']=observe('/tmp')
+                      result['observation_complete']=True
+                      result['reason']='no-execution-authority-no-hard-limit-attestation'
+              except Blocked as exc:
+                  result['reason']=str(exc)
               except OSError as exc:
-                  need(exc.errno in (errno.EAFNOSUPPORT, errno.EPERM, errno.EACCES), "socket-unexpected-error")
-              else:
-                  s.close()
-                  raise SystemExit("BLOCKED:socket-created")
-          # Bounded denial checks: no external connection and no committed memory pressure.
-          try:
-              mapping = mmap.mmap(-1, 268435457, prot=0)
-          except OSError as exc:
-              need(exc.errno == errno.ENOMEM, "mmap-unexpected-error")
-          else:
-              mapping.close()
-              raise SystemExit("BLOCKED:address-space-allocation-allowed")
-          # At most one attempted fork after kernel readback; unexpected child exits immediately.
-          try:
-              pid = os.fork()
-          except OSError as exc:
-              need(exc.errno == errno.EAGAIN, "fork-unexpected-error")
-          else:
-              if pid == 0:
-                  os._exit(0)
-              os.waitpid(pid, 0)
-              raise SystemExit("BLOCKED:second-task-allowed")
-          need(read(cg / "pids.current") == "1", "task-count-after-denial")
-          need(os.statvfs("/").f_flag & os.ST_RDONLY, "root-not-readonly")
-          need(os.statvfs("/sys/fs/cgroup").f_flag & os.ST_RDONLY, "cgroup-not-readonly")
-          print(json.dumps({"status": "PARTIAL_PREFLIGHT_ONLY", "uid_nonroot": True, "pids_max": 1, "address_space_hard": 268435456, "memory_max": 536870912, "swap_max": 0, "scratch_bytes": fs.f_blocks * fs.f_frsize, "scratch_inodes": fs.f_files, "network_socket_denial": True, "fork_denial": True, "address_space_denial": True, "VmRSS": status.get("VmRSS", "UNKNOWN").strip(), "VmHWM": status.get("VmHWM", "UNKNOWN").strip(), "memory_peak_bytes": read(cg / "memory.peak"), "candidate_tests_run": 0, "formal_pass_increment": 0}, sort_keys=True))
-          '''
-          args = ["/usr/bin/timeout","--signal=TERM","--kill-after=5s","90s","/usr/bin/sudo","-n","/usr/bin/systemd-run","--unit="+unit,"--wait","--pipe","--quiet","--collect","--service-type=exec"]
-          args += shlex.split("""-p DynamicUser=yes -p TasksMax=1 -p CPUQuota=100% -p LimitAS=268435456:268435456 -p MemoryMax=536870912 -p MemorySwapMax=0 -p LimitFSIZE=1048576:1048576 -p LimitCORE=0 -p RuntimeMaxSec=60s -p TimeoutStartSec=10s -p TimeoutStopSec=5s -p RuntimeRandomizedExtraSec=0 -p Restart=no -p KillMode=control-group -p SendSIGKILL=yes -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p AmbientCapabilities= -p ProtectSystem=strict -p ProtectHome=yes -p ProtectControlGroups=yes -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p PrivateNetwork=yes -p RestrictAddressFamilies= -p PrivateIPC=yes -p SystemCallArchitectures=native -p RestrictNamespaces=yes -p PrivateDevices=yes -p 'TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=16M,nr_inodes=256' -p 'InaccessiblePaths=/run /var/tmp /dev/shm' -p ReadOnlyPaths=/tmp -p 'TemporaryFileSystem=/tmp/scratch:rw,nosuid,nodev,noexec,size=16M,nr_inodes=256,mode=1777' -p WorkingDirectory=/tmp/scratch -p UMask=0077""")
-          args += ["/usr/bin/python3","-I","-B","-c",probe,unit,os.readlink("/proc/self/ns/net")]
-          def diagnose(prefix=False):
-              import json
-              if not prefix:
-                  time.sleep(0.5)
-              cmd = ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--boot", 
-                     "--no-pager", "--quiet", "--lines=8", "--output=json", "--output-fields=MESSAGE,ERRNO,UNIT,_SYSTEMD_UNIT,OBJECT_SYSTEMD_UNIT",
-                     "UNIT="+unit, "+", "_SYSTEMD_UNIT="+unit, "+", "OBJECT_SYSTEMD_UNIT="+unit]
-              if prefix:
-                  cmd = cmd[:-5] + ["--since=-2min", "--grep=^"+re.escape(unit)+": "]
-              try:
-                  with sp.Popen(cmd, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL) as reader:
-                      def limit(sig, frame):
-                          raise TimeoutError()
-                      signal.signal(signal.SIGALRM, limit)
-                      signal.alarm(2)
-                      try:
-                          data = reader.stdout.read(16385)
-                          reader.wait(timeout=1)
-                      finally:
-                          signal.alarm(0)
-                          if reader.poll() is None:
-                              reader.kill()
-                  if reader.returncode or len(data)>16384:
-                      print("JOURNAL unavailable or oversized")
-                      return
-                  count = 0
-                  matches = [0,0,0]
-                  for line in data.splitlines():
-                      item = json.loads(line)
-                      keys = ("UNIT","_SYSTEMD_UNIT","OBJECT_SYSTEMD_UNIT")
-                      flags = [item.get(key) == unit for key in keys]
-                      msg = item.get("MESSAGE")
-                      if prefix and not (isinstance(msg,str) and msg.startswith(unit+": ")):
-                          continue
-                      if not prefix and not any(flags):
-                          continue
-                      matches = [a+int(b) for a,b in zip(matches,flags)]
-                      if not isinstance(msg,str):
-                          continue
-                      kind = next((x for x in ("Failed at step","Failed to set up","Main process exited","Failed with result","Started","Starting","Stopped","Deactivated","Failed to start","NAMESPACE") if x in msg),"other")
-                      err = str(item.get("ERRNO",""))
-                      print("UNIT_EVENT", "prefix" if prefix else "fields",kind,err if re.fullmatch("[0-9]{1,4}",err) else "unknown")
-                      found = re.search(r"Failed (?:to set up (?:mount|IPC|UTS) namespacing|at step NAMESPACE|to open IPC namespace path|to mount |to bind mount )",msg)
-                      if found and count < 2:
-                          safe = re.sub(r"[^a-zA-Z0-9 /_.:()=+-]", "?", msg[found.start():][:280])
-                          err = str(item.get("ERRNO",""))
-                          print("UNIT_DIAG", safe, "errno", err if re.fullmatch("[0-9]{1,4}",err) else "unknown")
-                          count += 1
-                  print("JOURNAL_FIELDS", *matches, "JOURNAL_MATCHES",count)
-              except (OSError, ValueError, sp.SubprocessError):
-                  print("JOURNAL unavailable")
-          interrupt = []
-          def cancelled(sig, frame):
-              if not interrupt:
-                  interrupt.append(sig)
-          for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-              signal.signal(sig, cancelled)
-          proc = None
-          seen = empty = False
-          rc = None
-          event = None
-          stop = None
-          deadline = time.monotonic() + 96
-          try:
-              check(not interrupt, "cancel")
-              proc = sp.Popen(args, stdin=sp.DEVNULL)
-              while not interrupt and time.monotonic() < deadline:
-                  if event is None:
-                      try:
-                          event = (cg / "cgroup.events").open("rb", buffering=0)
-                          watch = select.poll()
-                          watch.register(event, select.POLLPRI | select.POLLERR)
-                      except FileNotFoundError:
-                          if proc.poll() is not None:
-                              break
-                          time.sleep(0.01)
-                          continue
-                  event.seek(0)
-                  val = dict(line.split() for line in event.read().splitlines())[b"populated"]
-                  if val == b"1" and not seen:
-                      seen = True
-                      try:
-                          raw = (cg / "cpu.max").read_text().strip()
-                          print("HOST_CPU_MAX",raw if re.fullmatch(r"(max|[0-9]+) [0-9]+",raw) else "invalid",flush=True)
-                      except OSError:
-                          print("HOST_CPU_MAX unavailable",flush=True)
-                      print("CGROUP", cg, "populated=1", flush=True)
-                  if seen and val == b"0":
-                      empty = True
-                      print("CGROUP populated=0", flush=True)
-                      break
-                  if proc.poll() is not None:
-                      break
-                  watch.poll(50)
-              if not interrupt:
-                  rc = proc.wait(timeout=max(0.1,deadline-time.monotonic()))
-          finally:
-              if event is not None:
-                  event.close()
-              try:
-                  if proc is not None and (proc.poll() is None or not absent() or not missing()):
-                      stop = sp.run(["/usr/bin/sudo","-n",ctl,"stop",unit],timeout=8,stdin=sp.DEVNULL).returncode
-                  if proc is not None:
-                      rc = proc.wait(timeout=8)
-              finally:
-                  print("PRECHECK_EXIT=" + str(rc), "STOP_EXIT", stop, "SIGNAL", interrupt, flush=True)
-                  until = time.monotonic() + 3
-                  while time.monotonic() < until:
-                      if absent() and missing():
-                          break
-                      time.sleep(0.1)
-                  gone = absent()
-                  unloaded = missing()
-                  print("CLEANUP", "seen", seen, "empty", empty, "cgroup_absent", gone, "unit_absent", unloaded, flush=True)
-                  if rc == 226 and not interrupt:
-                      diagnose()
-                      diagnose(True)
-                  check(gone and unloaded and stop in (None,0), "cleanup")
-          check(rc == 0 and not interrupt and seen and empty, "preflight")
-          print("PARTIAL_PREFLIGHT_ONLY; CANDIDATE_TESTS_NOT_RUN; NO_FORMAL_ADMISSION")
+                  result['reason']='os-error-'+str(exc.errno)
+              except (ValueError,KeyError,UnicodeError,AttributeError):
+                  result['reason']='invalid-observation'
+              print(json.dumps(result,sort_keys=True),flush=True)
+              return 2  # even a complete read-only diagnostic does not authorize any operation
+          
+          if __name__=='__main__':
+              sys.exit(main())
